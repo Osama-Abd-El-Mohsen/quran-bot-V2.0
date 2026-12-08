@@ -5,6 +5,7 @@ import nextcord
 import pyquran as q
 import datetime
 import asyncio
+import os
 from Database import QB_DataBase,audio,verse2,aya_Num
 
 intents = nextcord.Intents.default()
@@ -13,7 +14,7 @@ intents.members=True
 
 
 guild = [972498788235223040]
-token = 'OTcyNDk4NjQ1NjE2Mjk1OTY2.GmvcEc.Fp-DKrSxFmiifFmL0lJuktefbExvwow_SktxK4'
+token = os.environ["DISCORD_TOKEN"]
 statu = cycle(["/help", "Quran 🌜"])
 bot = commands.Bot(command_prefix='/',status=nextcord.Status.idle, help_command=None,intents=intents)
 so = 0
