@@ -6,6 +6,9 @@ import pyquran as q
 import datetime
 import asyncio
 import os
+import shutil
+import urllib.request
+from nextcord.opus import Encoder as OpusEncoder
 from Database import QB_DataBase,audio,verse2,aya_Num
 
 intents = nextcord.Intents.default()
@@ -21,6 +24,75 @@ so = 0
 global st, wait_time
 wait_time = 0
 
+# --- Audio cache -----------------------------------------------------------
+# Surahs are downloaded once into the persistent /data disk and played from
+# there, so daily traffic is only the Discord voice stream (48 kbps Opus),
+# well under the free plan's 1 GB/day limit.
+def _audio_dir():
+    for base in ("/data", "."):
+        try:
+            d = os.path.join(base, "audio_cache")
+            os.makedirs(d, exist_ok=True)
+            test = os.path.join(d, ".write_test")
+            with open(test, "w") as f:
+                f.write("ok")
+            os.remove(test)
+            return d
+        except Exception:
+            continue
+    return "audio_cache"
+
+AUDIO_DIR = _audio_dir()
+VOICE_BITRATE_KBPS = 48
+_cache_locks = {}
+_prewarm_started = False
+
+def surah_url(i):
+    return f"https://server8.mp3quran.net/afs/{audio[i]}.mp3"
+
+def surah_path(i):
+    return os.path.join(AUDIO_DIR, f"{audio[i]}.mp3")
+
+def _download_sync(url, path):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (QuranBot)"})
+    tmp = path + ".part"
+    with urllib.request.urlopen(req, timeout=120) as r, open(tmp, "wb") as f:
+        shutil.copyfileobj(r, f, 1024 * 64)
+    os.replace(tmp, path)
+
+async def ensure_cached(i):
+    """Return the local path for surah index i, downloading it first if
+    needed. Returns None if the download fails (caller streams instead)."""
+    path = surah_path(i)
+    if os.path.exists(path):
+        return path
+    lock = _cache_locks.setdefault(i, asyncio.Lock())
+    async with lock:
+        if os.path.exists(path):
+            return path
+        try:
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(None, _download_sync, surah_url(i), path)
+            return path
+        except Exception as e:
+            print(f"cache download failed for surah {i + 1}: {e}")
+            return None
+
+async def surah_source(i):
+    path = await ensure_cached(i)
+    if path:
+        return FFmpegPCMAudio(path, options="-loglevel panic")
+    return FFmpegPCMAudio(surah_url(i), options="-loglevel panic")
+
+async def prewarm_cache():
+    missing = [i for i in range(114) if not os.path.exists(surah_path(i))]
+    if missing:
+        print(f"Downloading {len(missing)} surahs to cache in {AUDIO_DIR} ...")
+    for i in missing:
+        await ensure_cached(i)
+    print("Audio cache ready")
+
 
 @tasks.loop(seconds=3)
 async def change_status():
@@ -31,6 +103,10 @@ async def change_status():
 
 @bot.event
 async def on_ready():
+    global _prewarm_started
+    if not _prewarm_started:
+        _prewarm_started = True
+        asyncio.create_task(prewarm_cache())
     change_status.start()
     print(f"Quran Bot Connected 🌜")
     
@@ -70,8 +146,14 @@ async def play(ctx: Interaction, start_from: int = SlashOption(description="اد
         x=(start_from-1)
         channel = bot.get_channel(1050770039181156422)
         voice = await channel.connect()
-        play= FFmpegPCMAudio(f"https://server8.mp3quran.net/afs/{audio[x]}.mp3",options = "-loglevel panic")
-        voice.play(play)
+        try:
+            if not voice.encoder:
+                voice.encoder = OpusEncoder()
+            voice.encoder.set_bitrate(VOICE_BITRATE_KBPS)
+            voice.encoder.set_fec(False)
+        except Exception as e:
+            print(f"encoder setup failed: {e}")
+        voice.play(await surah_source(x))
         voice = nextcord.utils.get(bot.voice_clients,guild=channel.guild)
         message = await channel2.send("Playing...Rn") 
         await channel.send(f" 🌛  تتم تلاوه سوره ( **{sura_Name}** ) الان ")
@@ -91,10 +173,10 @@ async def play(ctx: Interaction, start_from: int = SlashOption(description="اد
                 if x == 114 :
                     x=0
                 y =x+1
-                play= FFmpegPCMAudio(f"https://server8.mp3quran.net/afs/{audio[x]}.mp3",options = "-loglevel panic")
                 sura_Name = q.quran.get_sura_name(y)
-                voice.play(play)
+                voice.play(await surah_source(x))
                 await channel.send(f" 🌛  تتم تلاوه سوره ( **{sura_Name}** ) الان ")
+            await asyncio.sleep(2)
 
 
 
